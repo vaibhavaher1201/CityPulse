@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="180 130 664 640">
+  <defs>
+    <mask id="pinMask">
+      <rect x="0" y="0" width="1024" height="1024" fill="black"/>
+      <path d="M 512 248
+               C 439 248 380 307 380 380
+               C 380 460 512 700 512 700
+               C 512 700 644 460 644 380
+               C 644 307 585 248 512 248 Z" fill="white"/>
+      <polyline points="415,380 460,380 485,330 515,437 548,352 572,380 609,380"
+                fill="none" stroke="black" stroke-width="26"
+                stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <!-- signal arcs: right side -->
+  <path d="M 647 219 A 210 210 0 0 1 647 541" fill="none" stroke="#1b6ff5"
+        stroke-width="34" stroke-linecap="round" opacity="0.95"/>
+  <path d="M 692 165 A 280 280 0 0 1 692 595" fill="none" stroke="#1b6ff5"
+        stroke-width="30" stroke-linecap="round" opacity="0.55"/>
+
+  <!-- signal arcs: left side -->
+  <path d="M 377 219 A 210 210 0 0 0 377 541" fill="none" stroke="#1b6ff5"
+        stroke-width="34" stroke-linecap="round" opacity="0.95"/>
+  <path d="M 332 165 A 280 280 0 0 0 332 595" fill="none" stroke="#1b6ff5"
+        stroke-width="30" stroke-linecap="round" opacity="0.55"/>
+
+  <!-- the pin, with the pulse line cut out of it -->
+  <rect x="0" y="0" width="1024" height="1024" fill="#1b6ff5" mask="url(#pinMask)"/>
+</svg>

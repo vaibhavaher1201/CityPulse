@@ -1,0 +1,433 @@
+// CityPulse — crowd-powered city problem mapping
+//
+// Geography columns (`Unsupported("geography(Point, 4326)")`) are declared here so Prisma
+// keeps them in the table definition, but they are read/written through raw SQL helpers in
+// src/server/geo.ts. Prisma has no native PostGIS type support.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Runtime connection. In production this is Neon's POOLED string: serverless
+  // functions open a connection per invocation and would exhaust Postgres
+  // without a pooler in front.
+  url      = env("DATABASE_URL")
+  // Migrations need a direct, unpooled connection — PgBouncer in transaction
+  // mode cannot run the statements Prisma Migrate issues. Falls back to
+  // DATABASE_URL locally, where both are the same Docker container.
+  directUrl = env("DIRECT_DATABASE_URL")
+}
+
+// Extensions are deliberately NOT declared here.
+//
+// The postgis Docker image installs postgis, postgis_topology, fuzzystrmatch
+// and postgis_tiger_geocoder into the database on first boot. With Prisma's
+// `postgresqlExtensions` preview feature enabled, Prisma diffs that list
+// against the schema and reports the extras as drift, which blocks every
+// migration. Extensions are created instead by
+// prisma/migrations/00000000000000_postgis_extensions/migration.sql.
+
+// ---------------------------------------------------------------- enums
+
+enum Role {
+  CITIZEN
+  STAFF
+  DEPT_HEAD
+  ADMIN
+}
+
+enum IssueStatus {
+  OPEN
+  ACKNOWLEDGED
+  ASSIGNED
+  IN_PROGRESS
+  RESOLVED
+  REJECTED
+  REOPENED
+}
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum DedupeMethod {
+  NONE
+  AUTO
+  USER_CONFIRMED
+  MANUAL_MERGE
+}
+
+enum EventType {
+  CREATED
+  REPORT_ADDED
+  STATUS_CHANGED
+  ASSIGNED
+  MERGED
+  SPLIT
+  COMMENTED
+  SLA_BREACHED
+  REOPENED
+}
+
+// ---------------------------------------------------------------- city / org
+
+model City {
+  id        String   @id @default(cuid())
+  name      String
+  state     String
+  centerLat Float
+  centerLng Float
+  createdAt DateTime @default(now())
+
+  wards       Ward[]
+  departments Department[]
+  issues      Issue[]
+}
+
+model Ward {
+  id         String  @id @default(cuid())
+  cityId     String
+  number     Int
+  name       String
+  division   String?
+  population Int?
+
+  // geometry(Polygon|MultiPolygon, 4326) — written via raw SQL from GeoJSON
+  boundary Unsupported("geometry(MultiPolygon, 4326)")?
+
+  city         City          @relation(fields: [cityId], references: [id], onDelete: Cascade)
+  issues       Issue[]
+  routingRules RoutingRule[]
+  staff        User[]
+
+  @@unique([cityId, number])
+  @@index([cityId])
+}
+
+model Department {
+  id           String  @id @default(cuid())
+  cityId       String
+  name         String
+  slug         String
+  contactEmail String?
+  contactPhone String?
+
+  city         City          @relation(fields: [cityId], references: [id], onDelete: Cascade)
+  categories   Category[]
+  issues       Issue[]
+  staff        User[]
+  routingRules RoutingRule[]
+
+  @@unique([cityId, slug])
+}
+
+model Category {
+  id     String @id @default(cuid())
+  slug   String @unique
+  name   String
+  icon   String
+  colour String @default("#64748b")
+
+  /// Metres. Two reports further apart than this are never the same problem.
+  dedupeRadiusM Int @default(50)
+
+  /// 0-25, feeds the severity score. Water leakage outranks garbage.
+  baseWeight Int @default(10)
+
+  /// Hours to resolve before the SLA is breached.
+  defaultSlaHours Int @default(72)
+
+  /// Categories that may be confused with this one (pothole <-> damaged_road).
+  siblingSlugs String[] @default([])
+
+  defaultDepartmentId String?
+  defaultDepartment   Department? @relation(fields: [defaultDepartmentId], references: [id], onDelete: SetNull)
+
+  issues       Issue[]
+  reports      Report[]
+  routingRules RoutingRule[]
+}
+
+model RoutingRule {
+  id           String @id @default(cuid())
+  categoryId   String
+  wardId       String
+  departmentId String
+
+  category   Category   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  ward       Ward       @relation(fields: [wardId], references: [id], onDelete: Cascade)
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, wardId])
+}
+
+// ---------------------------------------------------------------- people
+
+model User {
+  id         String  @id @default(cuid())
+  phone      String? @unique
+  email      String? @unique
+  name       String?
+  password   String? // staff only; bcrypt/scrypt hash
+  role       Role    @default(CITIZEN)
+  trustScore Int     @default(50)
+  isBlocked  Boolean @default(false)
+
+  departmentId String?
+  wardId       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  department    Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  ward          Ward?          @relation(fields: [wardId], references: [id], onDelete: SetNull)
+  reports       Report[]
+  upvotes       Upvote[]
+  events        IssueEvent[]
+  assignedIssue Issue[]        @relation("AssignedIssues")
+  notifications Notification[]
+  otpCodes      OtpCode[]
+  refreshTokens RefreshToken[]
+
+  @@index([role])
+}
+
+model OtpCode {
+  id        String    @id @default(cuid())
+  phone     String
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  consumedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([phone, expiresAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------- the two-tier core
+
+/// The real-world problem. One Issue may hold hundreds of Reports.
+model Issue {
+  id       String @id @default(cuid())
+  publicId String @unique // CP-2026-0042
+
+  cityId       String
+  categoryId   String
+  wardId       String?
+  departmentId String?
+
+  /// Accuracy-weighted centroid of member reports.
+  location Unsupported("geography(Point, 4326)")?
+
+  lat     Float
+  lng     Float
+  address String?
+
+  title       String
+  description String?
+
+  status        IssueStatus @default(OPEN)
+  severity      Severity    @default(LOW)
+  severityScore Int         @default(0)
+
+  /// Denormalised count of member reports — drives severity and map weighting.
+  reportCount Int @default(1)
+  upvoteCount Int @default(0)
+
+  firstReportedAt DateTime  @default(now())
+  acknowledgedAt  DateTime?
+  assignedAt      DateTime?
+  resolvedAt      DateTime?
+  slaDueAt        DateTime?
+  slaBreached     Boolean   @default(false)
+
+  assignedToId       String?
+  resolutionNote     String?
+  resolutionPhotoKey String?
+
+  mergedIntoId String? // set when this issue was merged away
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  city         City         @relation(fields: [cityId], references: [id], onDelete: Cascade)
+  category     Category     @relation(fields: [categoryId], references: [id])
+  ward         Ward?        @relation(fields: [wardId], references: [id], onDelete: SetNull)
+  department   Department?  @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  assignedTo   User?        @relation("AssignedIssues", fields: [assignedToId], references: [id], onDelete: SetNull)
+  mergedInto   Issue?       @relation("IssueMerge", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom   Issue[]      @relation("IssueMerge")
+  reports      Report[]
+  events       IssueEvent[]
+  upvotes      Upvote[]
+  notifications Notification[]
+
+  @@index([categoryId, status, firstReportedAt])
+  @@index([wardId, status])
+  @@index([departmentId, status])
+  @@index([status, severityScore])
+}
+
+/// One citizen submission. Always belongs to exactly one Issue.
+model Report {
+  id      String @id @default(cuid())
+  issueId String
+
+  reporterId String?
+
+  /// Raw GPS of THIS submission — never overwritten by the issue centroid.
+  location Unsupported("geography(Point, 4326)")?
+
+  lat       Float
+  lng       Float
+  /// Device-reported GPS accuracy in metres. Widens the dedupe radius.
+  accuracyM Float @default(30)
+
+  categoryId  String
+  description String?
+
+  dedupeMethod DedupeMethod @default(NONE)
+  dedupeScore  Float?
+
+  deviceInfo String?
+  isHidden   Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  issue    Issue    @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  reporter User?    @relation(fields: [reporterId], references: [id], onDelete: SetNull)
+  category Category @relation(fields: [categoryId], references: [id])
+  photos   Photo[]
+
+  @@index([issueId])
+  @@index([reporterId, createdAt])
+}
+
+model Photo {
+  id         String @id @default(cuid())
+  reportId   String
+  storageKey String
+  thumbKey   String?
+  width      Int
+  height     Int
+  bytes      Int
+
+  /// 64-bit perceptual hash, stored signed. Compared with bit_count(a # b).
+  phash BigInt?
+
+  takenAt  DateTime?
+  exifLat  Float?
+  exifLng  Float?
+  createdAt DateTime @default(now())
+
+  report Report @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@index([reportId])
+}
+
+// ---------------------------------------------------------------- lifecycle & social
+
+model IssueEvent {
+  id      String    @id @default(cuid())
+  issueId String
+  actorId String?
+  type    EventType
+  payload Json?
+  note    String?
+  createdAt DateTime @default(now())
+
+  issue Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([issueId, createdAt])
+}
+
+model Upvote {
+  id        String   @id @default(cuid())
+  issueId   String
+  userId    String
+  createdAt DateTime @default(now())
+
+  issue Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([issueId, userId])
+}
+
+model Notification {
+  id       String    @id @default(cuid())
+  userId   String
+  issueId  String?
+  channel  String    @default("inapp")
+  template String
+  payload  Json?
+  sentAt   DateTime?
+  readAt   DateTime?
+  createdAt DateTime @default(now())
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  issue Issue? @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+model MergeLog {
+  id            String   @id @default(cuid())
+  sourceIssueId String
+  targetIssueId String
+  actorId       String?
+  reason        String?
+  /// Enough state to undo the merge.
+  snapshot      Json
+  revertedAt    DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([targetIssueId])
+}
+
+/// A processed photo that has been uploaded but not yet attached to a report.
+/// Holds the derived metadata so report creation does not have to re-decode the
+/// image, and ties the storage key to the uploader so one user cannot attach
+/// another user's photo. A nightly job deletes unclaimed rows older than 24h.
+model PendingUpload {
+  id         String   @id @default(cuid())
+  uploaderId String
+  storageKey String   @unique
+  thumbKey   String
+  width      Int
+  height     Int
+  bytes      Int
+  phash      BigInt?
+  takenAt    DateTime?
+  exifLat    Float?
+  exifLng    Float?
+  claimedAt  DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([uploaderId, createdAt])
+}
+
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}

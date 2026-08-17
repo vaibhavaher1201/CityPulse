@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: citypulse-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: citypulse
+      POSTGRES_PASSWORD: citypulse
+      POSTGRES_DB: citypulse
+    ports:
+      # Host port 5433 deliberately. 5432 is the default for a locally
+      # installed PostgreSQL, and binding both causes confusing "authentication
+      # failed" errors where a client reaches the wrong server. Inside the
+      # container Postgres still listens on 5432.
+      - "5433:5432"
+    volumes:
+      - citypulse_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citypulse -d citypulse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  citypulse_pgdata:
